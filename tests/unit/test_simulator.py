@@ -403,3 +403,378 @@ class TestCoupledEISSimulator:
                 acquisition_indices=[len(dataset)],
                 f_eval=frequencies,
             )
+
+
+class TestMovingTrajectoryEISSimulator:
+    """
+    A class to test the moving-trajectory linearisation mode of pybamm.EISSimulator.
+    """
+
+    pytestmark = pytest.mark.unit
+
+    @pytest.fixture
+    def model(self):
+        return pybamm.lithium_ion.SPM(options={"surface form": "differential"})
+
+    @pytest.fixture
+    def parameter_values(self):
+        parameter_values = pybamm.ParameterValues("Chen2020")
+        parameter_values.set_initial_state(0.9)
+        return parameter_values
+
+    @pytest.fixture
+    def rest_dataset(self):
+        time = np.arange(0, 601, 10.0)
+        return pybop.Dataset(
+            {
+                "Time [s]": time,
+                "Current [A]": np.zeros_like(time),
+                "Voltage [V]": np.zeros_like(time),
+            }
+        )
+
+    @pytest.fixture
+    def discharge_dataset(self):
+        time = np.arange(0, 601, 5.0)
+        return pybop.Dataset(
+            {
+                "Time [s]": time,
+                "Current [A]": np.full_like(time, 5.0),
+                "Voltage [V]": np.zeros_like(time),
+            }
+        )
+
+    def test_matches_stationary_on_resting_protocol(
+        self, model, parameter_values, rest_dataset
+    ):
+        """
+        Along a stationary resting trajectory, the moving-trajectory LTV DAE
+        reduces to the LTI system and must converge to the frozen spectrum.
+        """
+        frequencies = np.array([0.1, 1.0, 10.0, 100.0])
+        acquisitions = [0, 10]
+
+        moving_sim = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            protocol=rest_dataset,
+            acquisition_indices=acquisitions,
+            f_eval=frequencies,
+            moving_trajectory=True,
+            n_cycles=8,
+            steps_per_cycle=64,
+        )
+        assert moving_sim.moving_trajectory is True
+        moving_sol = moving_sim.solve()
+
+        stationary_sol = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            f_eval=frequencies,
+        ).solve()
+
+        z_moving = moving_sol["Impedance [Ohm]"].data
+        assert z_moving.shape == (len(rest_dataset), len(frequencies))
+        assert np.count_nonzero(~np.isnan(z_moving)) == len(acquisitions) * len(
+            frequencies
+        )
+        for idx in acquisitions:
+            np.testing.assert_allclose(
+                z_moving[idx],
+                stationary_sol["Impedance [Ohm]"].data,
+                rtol=5e-3,
+            )
+
+    def test_moving_vs_frozen_under_discharge(
+        self, model, parameter_values, discharge_dataset
+    ):
+        """
+        During active discharge, high-frequency windows span milliseconds so
+        moving and frozen spectra agree, whereas low-frequency windows span
+        hundreds of seconds of SOC drift and diverge from the frozen t=0 state.
+        """
+        frequencies = np.array([0.01, 100.0])
+        moving_sol = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            protocol=discharge_dataset,
+            acquisition_indices=[10],
+            f_eval=frequencies,
+            moving_trajectory=True,
+            n_cycles=4,
+            steps_per_cycle=64,
+        ).solve()
+
+        with pytest.warns(UserWarning, match="non-stationary operating point"):
+            frozen_sol = pybop.pybamm.EISSimulator(
+                model,
+                parameter_values=parameter_values,
+                protocol=discharge_dataset,
+                acquisition_indices=[10, 80],
+                f_eval=frequencies,
+                moving_trajectory=False,
+            ).solve()
+
+        z_mov = moving_sol["Impedance [Ohm]"].data[10]
+        z_froz_start = frozen_sol["Impedance [Ohm]"].data[10]
+        z_froz_later = frozen_sol["Impedance [Ohm]"].data[80]
+
+        # High frequency (100 Hz): 4 cycles = 0.04 s, negligible state drift
+        np.testing.assert_allclose(z_mov[1], z_froz_start[1], rtol=5e-3)
+
+        # Low frequency (0.01 Hz): 4 cycles = 400 s starting at t=50 s, final cycle is
+        # [350 s, 450 s] (~t = 400 s = index 80), so z_mov[0] shifts toward t=400 s
+        assert not np.allclose(z_mov[0], z_froz_start[0], rtol=1e-3)
+        assert abs(z_mov[0] - z_froz_later[0]) < abs(z_mov[0] - z_froz_start[0])
+
+    def test_multisine_perturbation_and_algebraic_consistency(
+        self, model, parameter_values, rest_dataset, discharge_dataset
+    ):
+        """
+        Test continuous multisine excitation (with non-zero initial current to
+        exercise consistent algebraic initialisation) and verify algebraic
+        constraint satisfaction along a moving discharge trajectory.
+        """
+        frequencies = np.array([0.05, 0.2, 1.0])
+        phases = np.array([0.4, 1.1, 2.3])
+
+        def multisine(t):
+            t_arr = np.asarray(t, dtype=float)
+            angles = 2.0 * np.pi * frequencies[:, None] * t_arr + phases[:, None]
+            val = 1e-3 * np.sum(np.sin(angles), axis=0)
+            return float(val.item()) if np.ndim(t) == 0 else val
+
+        # Stationary multisine impedance recovery
+        sim_rest = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            protocol=rest_dataset,
+            f_eval=frequencies,
+            moving_trajectory=True,
+            perturbation=multisine,
+            n_cycles=6,
+            steps_per_cycle=48,
+        )
+        assert "Perturbation current [A]" in sim_rest.default_variables
+        assert "Perturbation voltage [V]" in sim_rest.default_variables
+
+        sol_rest = sim_rest.solve()
+        t_rest = rest_dataset["Time [s]"]
+        np.testing.assert_allclose(
+            sol_rest["Perturbation current [A]"].data,
+            multisine(t_rest),
+            rtol=1e-10,
+            atol=1e-14,
+        )
+
+        stationary_sol = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            f_eval=frequencies,
+        ).solve()
+        np.testing.assert_allclose(
+            sol_rest["Impedance [Ohm]"].data[0],
+            stationary_sol["Impedance [Ohm]"].data,
+            rtol=5e-3,
+        )
+
+        # Direct check of algebraic constraint residuals along active discharge
+        sim_disc = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            protocol=discharge_dataset,
+            acquisition_indices=[0],
+            f_eval=frequencies,
+            moving_trajectory=True,
+            perturbation=multisine,
+        )
+        proto_sol = sim_disc._simulator.solve({})
+        t_traj = np.asarray(proto_sol.t, dtype=float).ravel()
+        y_traj = np.hstack(
+            [np.asarray(y_seg, dtype=float) for y_seg in proto_sol.all_ys]
+        )
+        sim_disc._model_rebuild({})
+
+        t_check = np.linspace(0.0, 20.0, 81)
+        dy_check = sim_disc._integrate_ltv_dae(t_check, t_traj, y_traj, multisine, {})
+        alg = sim_disc._alg_indices
+        b_scaled = sim_disc.b[:, 0] / sim_disc._i_scale
+        for k, t_val in enumerate(t_check):
+            y0_k = sim_disc._evaluate_trajectory_state(float(t_val), t_traj, y_traj)
+            jac_k = sim_disc._jacobian(float(t_val), y0_k, {})
+            residual = jac_k @ dy_check[:, k] + b_scaled * multisine(float(t_val))
+            np.testing.assert_allclose(residual[alg], 0.0, atol=1e-12)
+
+    def test_array_perturbation_and_linearity(self, model, parameter_values):
+        time = np.arange(0.0, 20.05, 0.05)
+        protocol = pybop.Dataset(
+            {
+                "Time [s]": time,
+                "Current [A]": np.full_like(time, 2.0),
+                "Voltage [V]": np.zeros_like(time),
+            }
+        )
+        # 0.5 Hz is below Nyquist (10 Hz); 15 Hz is above Nyquist and must give NaN
+        frequencies = np.array([0.5, 15.0])
+        pert_1 = 1e-3 * np.sin(2.0 * np.pi * 0.5 * time)
+        pert_5 = 5.0 * pert_1
+
+        sol_1 = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            protocol=protocol,
+            acquisition_indices=[0],
+            f_eval=frequencies,
+            moving_trajectory=True,
+            perturbation=pert_1,
+        ).solve()
+        sol_5 = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=parameter_values,
+            protocol=protocol,
+            acquisition_indices=[0],
+            f_eval=frequencies,
+            moving_trajectory=True,
+            perturbation=pert_5,
+        ).solve()
+
+        np.testing.assert_allclose(
+            sol_5["Perturbation voltage [V]"].data,
+            5.0 * sol_1["Perturbation voltage [V]"].data,
+            rtol=1e-10,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            sol_5["Impedance [Ohm]"].data[0, 0],
+            sol_1["Impedance [Ohm]"].data[0, 0],
+            rtol=1e-10,
+        )
+        assert np.isnan(sol_1["Impedance [Ohm]"].data[0, 1])
+
+    def test_input_parameters_and_geometric_rebuild(
+        self, model, parameter_values, discharge_dataset
+    ):
+        frequencies = np.array([1.0, 50.0])
+        acquisitions = [0, 20]
+        inputs = {
+            "Positive particle diffusivity [m2.s-1]": 4e-15,
+            "Negative particle diffusivity [m2.s-1]": 3.0e-14,
+        }
+
+        fixed = copy(parameter_values)
+        fixed.update(inputs)
+        expected = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=fixed,
+            protocol=discharge_dataset,
+            acquisition_indices=acquisitions,
+            f_eval=frequencies,
+            moving_trajectory=True,
+        ).solve()
+
+        fitted = copy(parameter_values)
+        fitted.update(
+            {
+                name: pybop.Parameter(pybop.Uniform(val / 2, val * 2))
+                for name, val in inputs.items()
+            }
+        )
+        actual = pybop.pybamm.EISSimulator(
+            model,
+            parameter_values=fitted,
+            protocol=discharge_dataset,
+            acquisition_indices=acquisitions,
+            f_eval=frequencies,
+            moving_trajectory=True,
+            build_every_time=True,
+        ).solve(inputs=inputs)
+
+        for name in expected.variable_names:
+            np.testing.assert_allclose(
+                actual[name].data, expected[name].data, rtol=1e-10
+            )
+
+    def test_validation_and_window_warning(self, model, rest_dataset):
+        frequencies = [0.1, 1.0]
+
+        with pytest.raises(
+            ValueError,
+            match="A perturbation can only be passed when moving_trajectory is True.",
+        ):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                acquisition_indices=[0],
+                f_eval=frequencies,
+                perturbation=np.zeros(len(rest_dataset)),
+            )
+
+        with pytest.raises(
+            ValueError,
+            match="A protocol is required when moving_trajectory is True.",
+        ):
+            pybop.pybamm.EISSimulator(model, f_eval=frequencies, moving_trajectory=True)
+
+        with pytest.raises(
+            ValueError,
+            match="Either acquisition_indices or a perturbation is required",
+        ):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                f_eval=frequencies,
+                moving_trajectory=True,
+            )
+
+        with pytest.raises(ValueError, match="n_cycles must be at least 1."):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                acquisition_indices=[0],
+                f_eval=frequencies,
+                moving_trajectory=True,
+                n_cycles=0,
+            )
+
+        with pytest.raises(ValueError, match="steps_per_cycle must be at least 8."):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                acquisition_indices=[0],
+                f_eval=frequencies,
+                moving_trajectory=True,
+                steps_per_cycle=4,
+            )
+
+        with pytest.raises(
+            ValueError, match="perturbation_amplitude must be positive."
+        ):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                acquisition_indices=[0],
+                f_eval=frequencies,
+                moving_trajectory=True,
+                perturbation_amplitude=0.0,
+            )
+
+        with pytest.raises(
+            ValueError,
+            match="An array perturbation must be 1D with the same length as protocol.",
+        ):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                f_eval=frequencies,
+                moving_trajectory=True,
+                perturbation=np.zeros(5),
+            )
+
+        with pytest.warns(UserWarning, match="extends beyond the end of the protocol"):
+            pybop.pybamm.EISSimulator(
+                model,
+                protocol=rest_dataset,
+                acquisition_indices=[len(rest_dataset) - 1],
+                f_eval=[0.1],
+                moving_trajectory=True,
+            ).solve()
