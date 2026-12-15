@@ -554,11 +554,15 @@ class TestMovingTrajectoryEISSimulator:
             perturbation=multisine,
             n_cycles=6,
             steps_per_cycle=48,
+            store_window_waveforms=True,
         )
         assert "Perturbation current [A]" in sim_rest.default_variables
         assert "Perturbation voltage [V]" in sim_rest.default_variables
 
         sol_rest = sim_rest.solve()
+        assert 0 in sol_rest.window_waveforms
+        t_win = sol_rest.window_waveforms[0]["Time [s]"]
+        np.testing.assert_allclose(np.diff(t_win), t_win[1] - t_win[0], rtol=1e-10)
         t_rest = rest_dataset["Time [s]"]
         np.testing.assert_allclose(
             sol_rest["Perturbation current [A]"].data,

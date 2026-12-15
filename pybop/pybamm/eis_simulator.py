@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import casadi
 import numpy as np
 import pybamm
+from scipy.linalg import lu_factor, lu_solve
 from scipy.sparse import csc_matrix
 from scipy.sparse.linalg import spsolve
 
@@ -89,6 +90,10 @@ class EISSimulator(BaseSimulator):
     steps_per_cycle : int, optional
         Number of integration steps per oscillation period in the time-varying linear
         DAE solver (default: 64).
+    store_window_waveforms : bool, optional
+        If True and a custom `perturbation` is supplied with `moving_trajectory=True`,
+        store uniformly sampled raw current and voltage waveforms for each acquisition
+        window on `solution.window_waveforms` (default: False).
     """
 
     def __init__(
@@ -115,6 +120,7 @@ class EISSimulator(BaseSimulator):
         perturbation_amplitude: float = 1e-3,
         n_cycles: int = 4,
         steps_per_cycle: int = 64,
+        store_window_waveforms: bool = False,
     ):
         if not moving_trajectory and perturbation is not None:
             raise ValueError(
@@ -177,6 +183,7 @@ class EISSimulator(BaseSimulator):
         self._perturbation_amplitude = float(perturbation_amplitude)
         self._n_cycles = int(n_cycles)
         self._steps_per_cycle = int(steps_per_cycle)
+        self._store_window_waveforms = bool(store_window_waveforms)
         self._discontinuities = (
             protocol.get_discontinuities() if isinstance(protocol, Dataset) else None
         )
@@ -501,7 +508,7 @@ class EISSimulator(BaseSimulator):
         zs[:] = np.nan
         for i in self._acquisition_indices:
             y_i = np.asarray(y[:, i]).reshape(-1, 1)
-            if np.abs(y_i[-1]) > 1e-10:
+            if np.abs(y_i[-1]) > 1e-10 and not self._moving_trajectory:
                 warnings.warn(
                     f"The current is not zero at time t={t[i]} s, meaning the "
                     "impedance is linearised about a non-stationary operating point.",
@@ -590,23 +597,30 @@ class EISSimulator(BaseSimulator):
         # As in _simulate_with_protocol, this must come after the time-domain solve.
         self._model_rebuild(inputs)
 
+        baseline_current = np.asarray(
+            protocol_solution["Current [A]"].data, dtype=float
+        )
+        baseline_voltage = np.asarray(
+            protocol_solution["Voltage [V]"].data, dtype=float
+        )
+
         if self._perturbation is None:
             zs = self._simulate_per_frequency_windows(t_traj, y_traj, inputs)
             pert_current = None
             pert_voltage = None
+            window_waveforms = {}
         else:
-            zs, pert_current, pert_voltage = self._simulate_custom_perturbation(
-                t_traj, y_traj, inputs
+            zs, pert_current, pert_voltage, window_waveforms = (
+                self._simulate_custom_perturbation(
+                    t_traj, y_traj, baseline_current, baseline_voltage, inputs
+                )
             )
 
         solution = Solution(inputs)
+        solution.window_waveforms = window_waveforms
         solution.set_solution_variable("Time [s]", data=t)
-        solution.set_solution_variable(
-            "Current [A]", data=protocol_solution["Current [A]"].data
-        )
-        solution.set_solution_variable(
-            "Voltage [V]", data=protocol_solution["Voltage [V]"].data
-        )
+        solution.set_solution_variable("Current [A]", data=baseline_current)
+        solution.set_solution_variable("Voltage [V]", data=baseline_voltage)
         solution.set_solution_variable("Impedance [Ohm]", data=zs)
         if pert_current is not None:
             solution.set_solution_variable(
@@ -689,8 +703,13 @@ class EISSimulator(BaseSimulator):
         return zs
 
     def _simulate_custom_perturbation(
-        self, t_traj: np.ndarray, y_traj: np.ndarray, inputs: "Inputs"
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self,
+        t_traj: np.ndarray,
+        y_traj: np.ndarray,
+        baseline_current: np.ndarray,
+        baseline_voltage: np.ndarray,
+        inputs: "Inputs",
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[int, dict[str, np.ndarray]]]:
         """
         Integrate the time-varying linearised DAE once across the protocol under a
         user-supplied current perturbation (such as a single sine or multisine) and
@@ -699,23 +718,61 @@ class EISSimulator(BaseSimulator):
         frequencies = np.asarray(self._f_eval, dtype=float)
         is_callable_pert = callable(self._perturbation)
 
-        if is_callable_pert:
-            pert_fn = self._perturbation
+        # Determine sorted, non-overlapping acquisition windows [t_w_start, t_w_end]
+        acq_list = sorted(int(idx) for idx in self._acquisition_indices)
+        windows: list[tuple[int, float, float, float]] = []
+        if len(frequencies) > 0:
+            f_min = float(np.min(frequencies))
+            for pos, idx in enumerate(acq_list):
+                t_w_start = float(t_traj[idx])
+                if len(acq_list) == 1 and idx == 0:
+                    t_w_end = float(t_traj[-1])
+                else:
+                    next_bound = (
+                        float(t_traj[acq_list[pos + 1]])
+                        if pos + 1 < len(acq_list)
+                        and t_traj[acq_list[pos + 1]] > t_w_start
+                        else float(t_traj[-1])
+                    )
+                    t_w_end = min(t_w_start + self._n_cycles / f_min, next_bound)
+                duration = t_w_end - t_w_start
+                n_avail = int(np.floor(duration * f_min + 1e-12))
+                n_settle = min(n_avail - 1, self._n_cycles - 1) if n_avail >= 2 else 0
+                t_meas_start = t_w_start + n_settle / f_min
+                windows.append((idx, t_w_start, t_meas_start, t_w_end))
 
-            def u_func(t_val: float) -> float:
-                return float(np.asarray(pert_fn(t_val)).item())
+        if (
+            is_callable_pert
+            and len(frequencies) > 0
+            and t_traj[-1] > t_traj[0]
+            and self.M.shape[0] <= 250
+        ):
+            return self._simulate_streaming_callable_perturbation(
+                t_traj,
+                y_traj,
+                baseline_current,
+                baseline_voltage,
+                frequencies,
+                windows,
+                inputs,
+            )
+
+        if is_callable_pert:
+            u_eval = self._perturbation
 
             if len(frequencies) > 0 and t_traj[-1] > t_traj[0]:
                 f_max = float(np.max(frequencies))
                 dt_target = 1.0 / (self._steps_per_cycle * f_max)
-                total_span = float(t_traj[-1] - t_traj[0])
+                active_span = sum(
+                    max(0.0, w_end - w_start) for _, w_start, _, w_end in windows
+                )
                 max_substeps = 200_000
-                if total_span / dt_target > max_substeps:
-                    dt_target = total_span / max_substeps
+                if active_span / dt_target > max_substeps:
+                    dt_target = active_span / max_substeps
                     warnings.warn(
                         f"Continuous perturbation integration capped at {max_substeps} "
-                        f"steps (dt={dt_target:g} s). Consider lowering max(f_eval) or "
-                        "shortening the protocol window.",
+                        f"window steps (dt={dt_target:g} s). Consider lowering "
+                        "max(f_eval) or shortening the acquisition windows.",
                         stacklevel=2,
                     )
                 segments = []
@@ -723,11 +780,17 @@ class EISSimulator(BaseSimulator):
                 cursor = 0
                 for k in range(len(t_traj) - 1):
                     proto_indices[k] = cursor
-                    dt_k = float(t_traj[k + 1] - t_traj[k])
-                    n_sub = max(1, int(np.ceil(dt_k / dt_target)))
-                    segments.append(
-                        np.linspace(t_traj[k], t_traj[k + 1], n_sub + 1)[:-1]
+                    t0_k = float(t_traj[k])
+                    t1_k = float(t_traj[k + 1])
+                    in_any_window = any(
+                        t1_k > w_start - 1e-12 and t0_k < w_end + 1e-12
+                        for _, w_start, _, w_end in windows
                     )
+                    dt_k = t1_k - t0_k
+                    n_sub = (
+                        max(1, int(np.ceil(dt_k / dt_target))) if in_any_window else 1
+                    )
+                    segments.append(np.linspace(t0_k, t1_k, n_sub + 1)[:-1])
                     cursor += n_sub
                 proto_indices[-1] = cursor
                 segments.append(np.array([t_traj[-1]], dtype=float))
@@ -738,50 +801,23 @@ class EISSimulator(BaseSimulator):
         else:
             pert_arr = self._perturbation
 
-            def u_func(t_val: float) -> float:
-                if t_val <= t_traj[0]:
-                    return float(pert_arr[0])
-                if t_val >= t_traj[-1]:
-                    return float(pert_arr[-1])
-                k = int(np.searchsorted(t_traj, t_val, side="right")) - 1
-                k = min(max(k, 0), len(t_traj) - 2)
-                dt_k = t_traj[k + 1] - t_traj[k]
-                if dt_k <= 0.0:
-                    return float(pert_arr[k + 1])
-                alpha = (t_val - t_traj[k]) / dt_k
-                return float((1.0 - alpha) * pert_arr[k] + alpha * pert_arr[k + 1])
+            def u_eval(t_val: float | np.ndarray) -> float | np.ndarray:
+                return np.interp(t_val, t_traj, pert_arr)
 
             t_grid = t_traj
             proto_indices = np.arange(len(t_traj))
 
-        dy_grid = self._integrate_ltv_dae(t_grid, t_traj, y_traj, u_func, inputs)
+        dy_grid = self._integrate_ltv_dae(t_grid, t_traj, y_traj, u_eval, inputs)
         pert_current = self._i_scale * dy_grid[-1, proto_indices]
         pert_voltage = self._v_scale * dy_grid[-2, proto_indices]
 
         zs = np.empty((len(t_traj), len(frequencies)), dtype=np.complex128)
         zs[:] = np.nan
+        window_waveforms: dict[int, dict[str, np.ndarray]] = {}
         if len(frequencies) == 0:
-            return zs, pert_current, pert_voltage
+            return zs, pert_current, pert_voltage, window_waveforms
 
-        acq_list = list(self._acquisition_indices)
-        f_min = float(np.min(frequencies))
-        for pos, idx in enumerate(acq_list):
-            t_w_start = float(t_traj[idx])
-            if len(acq_list) == 1 and idx == 0:
-                t_w_end = float(t_traj[-1])
-            else:
-                next_bound = (
-                    float(t_traj[acq_list[pos + 1]])
-                    if pos + 1 < len(acq_list) and t_traj[acq_list[pos + 1]] > t_w_start
-                    else float(t_traj[-1])
-                )
-                t_w_end = min(t_w_start + self._n_cycles / f_min, next_bound)
-
-            duration = t_w_end - t_w_start
-            n_avail = int(np.floor(duration * f_min + 1e-12))
-            n_settle = min(n_avail - 1, self._n_cycles - 1) if n_avail >= 2 else 0
-            t_meas_start = t_w_start + n_settle / f_min
-
+        for idx, t_w_start, t_meas_start, t_w_end in windows:
             mask = (t_grid >= t_meas_start - 1e-12) & (t_grid <= t_w_end + 1e-12)
             zs[idx, :] = self._extract_harmonic_impedance(
                 t_grid[mask],
@@ -789,8 +825,335 @@ class EISSimulator(BaseSimulator):
                 frequencies,
                 check_nyquist=not is_callable_pert,
             )
+            if self._store_window_waveforms:
+                w_mask = (t_grid >= t_w_start - 1e-12) & (t_grid < t_w_end - 1e-12)
+                t_win = t_grid[w_mask]
+                i_pert_win = self._i_scale * dy_grid[-1, w_mask]
+                v_pert_win = self._v_scale * dy_grid[-2, w_mask]
+                window_waveforms[idx] = {
+                    "Time [s]": t_win,
+                    "Perturbation current [A]": i_pert_win,
+                    "Perturbation voltage [V]": v_pert_win,
+                    "Current [A]": np.interp(t_win, t_traj, baseline_current)
+                    + i_pert_win,
+                    "Voltage [V]": np.interp(t_win, t_traj, baseline_voltage)
+                    + v_pert_win,
+                }
 
-        return zs, pert_current, pert_voltage
+        return zs, pert_current, pert_voltage, window_waveforms
+
+    def _simulate_streaming_callable_perturbation(
+        self,
+        t_traj: np.ndarray,
+        y_traj: np.ndarray,
+        baseline_current: np.ndarray,
+        baseline_voltage: np.ndarray,
+        frequencies: np.ndarray,
+        windows: list[tuple[int, float, float, float]],
+        inputs: "Inputs",
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[int, dict[str, np.ndarray]]]:
+        """
+        Stream the TR-BDF2 integration of a callable broadband perturbation (e.g. a
+        multisine spanning mHz to kHz) slice-by-slice in constant memory, updating the
+        trajectory Jacobian along short slices, accumulating the harmonic normal
+        equations on the fly, and optionally recording uniform window waveforms.
+        """
+        u_eval = self._perturbation
+        n_states = self.M.shape[0]
+        n_traj = len(t_traj)
+        n_freqs = len(frequencies)
+        two_pi_freqs = 2.0 * np.pi * frequencies
+
+        f_max = float(np.max(frequencies))
+        dt_target = 1.0 / (self._steps_per_cycle * f_max)
+        active_span = sum(max(0.0, w_end - w_start) for _, w_start, _, w_end in windows)
+        max_substeps = 50_000_000
+        if active_span / dt_target > max_substeps:
+            dt_target = active_span / max_substeps
+            warnings.warn(
+                f"Continuous perturbation integration capped at {max_substeps} "
+                f"window steps (dt={dt_target:g} s). Consider lowering "
+                "max(f_eval) or shortening the acquisition windows.",
+                stacklevel=2,
+            )
+
+        dt_jac_max = 0.1
+        gamma = 2.0 - np.sqrt(2.0)
+        d_coeff = 0.5 * gamma
+        c2 = 1.0 / (gamma * (2.0 - gamma))
+        c1 = ((1.0 - gamma) ** 2) / (gamma * (2.0 - gamma))
+        b_vec = self.b[:, 0] / self._i_scale
+        alg = self._alg_indices
+        ident = np.eye(n_states)
+
+        built_model = self.simulation.built_model
+        casadi_inputs = (
+            casadi.vertcat(*[inputs[name] for name in sorted(inputs)])
+            if inputs is not None and built_model.convert_to_format == "casadi"
+            else inputs or []
+        )
+        m_dense = self.M.toarray()
+
+        def eval_jac_dense(t_val: float) -> np.ndarray:
+            y0_val = self._evaluate_trajectory_state(t_val, t_traj, y_traj)
+            raw = built_model.jac_rhs_algebraic_eval(t_val, y0_val, casadi_inputs)
+            return raw.full() if hasattr(raw, "full") else np.asarray(raw, dtype=float)
+
+        def eval_u_vec(t_arr: np.ndarray) -> np.ndarray:
+            try:
+                vals = np.asarray(u_eval(t_arr), dtype=float).ravel()
+                if len(vals) == len(t_arr):
+                    return vals
+            except Exception:
+                pass
+            return np.array(
+                [float(np.asarray(u_eval(float(tv))).item()) for tv in t_arr]
+            )
+
+        def step_trbdf2(
+            t_from: float,
+            t_to: float,
+            x_from: np.ndarray,
+            jac_from: np.ndarray,
+            u_from: float,
+        ) -> tuple[np.ndarray, np.ndarray, float]:
+            dt_step = t_to - t_from
+            if dt_step <= 0.0:
+                return x_from, jac_from, u_from
+            hd = dt_step * d_coeff
+            tg = t_from + gamma * dt_step
+            rn = jac_from @ x_from + b_vec * u_from
+            rn[alg] = 0.0
+            jg = eval_jac_dense(tg)
+            ug, un = eval_u_vec(np.array([tg, t_to]))
+            xg = np.linalg.solve(
+                m_dense - hd * jg, m_dense @ x_from + hd * (rn + b_vec * ug)
+            )
+            jn = eval_jac_dense(t_to)
+            xn = np.linalg.solve(
+                m_dense - hd * jn,
+                m_dense @ (c2 * xg - c1 * x_from) + hd * (b_vec * un),
+            )
+            return xn, jn, float(un)
+
+        t_0 = float(t_traj[0])
+        u_0 = float(eval_u_vec(np.array([t_0]))[0])
+        jac_0_sparse = self._jacobian(
+            t_0, self._evaluate_trajectory_state(t_0, t_traj, y_traj), inputs
+        )
+        x_n = self._consistent_initial_perturbation(jac_0_sparse, u_0)
+
+        pert_current = np.empty(n_traj, dtype=float)
+        pert_voltage = np.empty(n_traj, dtype=float)
+        pert_current[0] = self._i_scale * x_n[-1]
+        pert_voltage[0] = self._v_scale * x_n[-2]
+
+        n_basis = 2 * n_freqs + 1
+        ata_list = [np.zeros((n_basis, n_basis), dtype=float) for _ in windows]
+        atb_list = [np.zeros((n_basis, 2), dtype=float) for _ in windows]
+        max_i_list = [0.0 for _ in windows]
+        count_list = [0 for _ in windows]
+        window_waveforms: dict[int, dict[str, np.ndarray]] = {}
+
+        def accumulate_window_chunk(
+            w_pos: int,
+            t_meas_start: float,
+            t_w_end: float,
+            t_samples: np.ndarray,
+            v_samples: np.ndarray,
+            i_samples: np.ndarray,
+        ) -> None:
+            in_meas = (t_samples >= t_meas_start - 1e-12) & (
+                t_samples <= t_w_end + 1e-12
+            )
+            if not np.any(in_meas):
+                return
+            t_sel = t_samples[in_meas]
+            vi_sel = np.column_stack((v_samples[in_meas], i_samples[in_meas]))
+            tau = t_sel - t_meas_start
+            phi = np.ones((len(t_sel), n_basis), dtype=float)
+            angles = tau[:, None] * two_pi_freqs[None, :]
+            phi[:, 1::2] = np.cos(angles)
+            phi[:, 2::2] = np.sin(angles)
+            ata_list[w_pos] += phi.T @ phi
+            atb_list[w_pos] += phi.T @ vi_sel
+            max_i_list[w_pos] = max(
+                max_i_list[w_pos], float(np.max(np.abs(vi_sel[:, 1])))
+            )
+            count_list[w_pos] += len(t_sel)
+
+        t_cur = t_0
+        u_n = u_0
+        jac_n = jac_0_sparse.toarray()
+        k_traj = 1
+        sub = max(1, self._steps_per_cycle // 4)
+        dt_sample_target = sub * dt_target
+
+        for w_pos, (idx, t_w_start, t_meas_start, t_w_end) in enumerate(windows):
+            # Step along baseline protocol nodes up to the window start t_w_start
+            while k_traj < n_traj and t_traj[k_traj] <= t_w_start + 1e-12:
+                tk = float(t_traj[k_traj])
+                x_n, jac_n, u_n = step_trbdf2(t_cur, tk, x_n, jac_n, u_n)
+                t_cur = tk
+                pert_current[k_traj] = self._i_scale * x_n[-1]
+                pert_voltage[k_traj] = self._v_scale * x_n[-2]
+                k_traj += 1
+
+            if t_w_start > t_cur + 1e-12:
+                x_n, jac_n, u_n = step_trbdf2(t_cur, t_w_start, x_n, jac_n, u_n)
+                t_cur = t_w_start
+
+            d_win = t_w_end - t_w_start
+            if d_win <= 0.0:
+                continue
+
+            # Uniform window sampling grid across [t_w_start, t_w_end) so raw FFTs
+            # align with exact harmonic bins without resampling leakage.
+            n_slices = max(1, int(np.ceil(d_win / dt_jac_max)))
+            blocks_per_slice = max(
+                1, int(np.ceil((d_win / n_slices) / dt_sample_target))
+            )
+            n_win_samples = n_slices * blocks_per_slice
+            dt_sample = d_win / n_win_samples
+            h = dt_sample / sub
+            h_d = h * d_coeff
+
+            if self._store_window_waveforms:
+                i_win = np.empty(n_win_samples, dtype=float)
+                v_win = np.empty(n_win_samples, dtype=float)
+                i_win[0] = x_n[-1]
+                v_win[0] = x_n[-2]
+                write_pos = 1
+
+            accumulate_window_chunk(
+                w_pos,
+                t_meas_start,
+                t_w_end,
+                np.array([t_w_start]),
+                np.array([x_n[-2]]),
+                np.array([x_n[-1]]),
+            )
+
+            for s_idx in range(n_slices):
+                ts0 = t_w_start + s_idx * blocks_per_slice * dt_sample
+                ts1 = (
+                    t_w_end
+                    if s_idx == n_slices - 1
+                    else t_w_start + (s_idx + 1) * blocks_per_slice * dt_sample
+                )
+
+                jac_slice = eval_jac_dense(ts1)
+                jac_diff = jac_slice.copy()
+                jac_diff[alg, :] = 0.0
+
+                lu_piv = lu_factor(m_dense - h_d * jac_slice)
+                g1 = lu_solve(lu_piv, m_dense + h_d * jac_diff)
+                p1 = lu_solve(lu_piv, h_d * b_vec)
+                g_step = lu_solve(lu_piv, m_dense @ (c2 * g1 - c1 * ident))
+                p_gamma = lu_solve(lu_piv, c2 * (m_dense @ p1))
+
+                n_micro = blocks_per_slice * sub
+                t_micro = ts0 + np.arange(n_micro + 1, dtype=float) * h
+                u_gammas = eval_u_vec(t_micro[:-1] + gamma * h)
+                u_nexts = eval_u_vec(t_micro[1:])
+                forcing = (
+                    p_gamma[:, None] * u_gammas[None, :]
+                    + p1[:, None] * u_nexts[None, :]
+                )
+
+                if sub == 1:
+                    g_blk = g_step
+                    f_blk = forcing
+                else:
+                    f_reshaped = forcing.reshape(n_states, blocks_per_slice, sub)
+                    f_blk = f_reshaped[:, :, sub - 1].copy()
+                    g_pow = g_step
+                    for r_idx in range(sub - 2, -1, -1):
+                        f_blk += g_pow @ f_reshaped[:, :, r_idx]
+                        g_pow = g_pow @ g_step
+                    g_blk = g_pow
+
+                t_blocks = (
+                    ts0 + np.arange(1, blocks_per_slice + 1, dtype=float) * dt_sample
+                )
+                if s_idx == n_slices - 1:
+                    t_blocks[-1] = t_w_end
+
+                v_blk = np.empty(blocks_per_slice, dtype=float)
+                i_blk = np.empty(blocks_per_slice, dtype=float)
+                for b_idx in range(blocks_per_slice):
+                    x_prev = x_n
+                    t_prev = ts0 + b_idx * dt_sample
+                    t_blk = float(t_blocks[b_idx])
+                    x_n = g_blk @ x_n + f_blk[:, b_idx]
+                    v_blk[b_idx] = x_n[-2]
+                    i_blk[b_idx] = x_n[-1]
+
+                    while k_traj < n_traj and t_traj[k_traj] <= t_blk + 1e-12:
+                        tk = float(t_traj[k_traj])
+                        if abs(tk - t_blk) <= 1e-12:
+                            xk = x_n
+                        else:
+                            u_prev = float(eval_u_vec(np.array([t_prev]))[0])
+                            xk, _, _ = step_trbdf2(
+                                t_prev, tk, x_prev, jac_slice, u_prev
+                            )
+                        pert_current[k_traj] = self._i_scale * xk[-1]
+                        pert_voltage[k_traj] = self._v_scale * xk[-2]
+                        k_traj += 1
+
+                accumulate_window_chunk(
+                    w_pos, t_meas_start, t_w_end, t_blocks, v_blk, i_blk
+                )
+
+                if self._store_window_waveforms and write_pos < n_win_samples:
+                    n_copy = min(blocks_per_slice, n_win_samples - write_pos)
+                    i_win[write_pos : write_pos + n_copy] = i_blk[:n_copy]
+                    v_win[write_pos : write_pos + n_copy] = v_blk[:n_copy]
+                    write_pos += n_copy
+
+                jac_n = jac_slice
+                u_n = float(u_nexts[-1])
+                t_cur = ts1
+
+            if self._store_window_waveforms:
+                t_win = t_w_start + np.arange(n_win_samples, dtype=float) * dt_sample
+                i_pert_win = self._i_scale * i_win
+                v_pert_win = self._v_scale * v_win
+                window_waveforms[idx] = {
+                    "Time [s]": t_win,
+                    "Perturbation current [A]": i_pert_win,
+                    "Perturbation voltage [V]": v_pert_win,
+                    "Current [A]": np.interp(t_win, t_traj, baseline_current)
+                    + i_pert_win,
+                    "Voltage [V]": np.interp(t_win, t_traj, baseline_voltage)
+                    + v_pert_win,
+                }
+
+        while k_traj < n_traj:
+            tk = float(t_traj[k_traj])
+            x_n, jac_n, u_n = step_trbdf2(t_cur, tk, x_n, jac_n, u_n)
+            t_cur = tk
+            pert_current[k_traj] = self._i_scale * x_n[-1]
+            pert_voltage[k_traj] = self._v_scale * x_n[-2]
+            k_traj += 1
+
+        zs = np.empty((n_traj, n_freqs), dtype=np.complex128)
+        zs[:] = np.nan
+        for w_pos, (idx, _, _, _) in enumerate(windows):
+            if count_list[w_pos] < 3:
+                continue
+            coeffs, _, _, _ = np.linalg.lstsq(
+                ata_list[w_pos], atb_list[w_pos], rcond=None
+            )
+            i_tol = 1e-12 * max(1.0, max_i_list[w_pos])
+            for f_idx in range(n_freqs):
+                v_phasor = coeffs[2 * f_idx + 1, 0] - 1.0j * coeffs[2 * f_idx + 2, 0]
+                i_phasor = coeffs[2 * f_idx + 1, 1] - 1.0j * coeffs[2 * f_idx + 2, 1]
+                if abs(i_phasor) > i_tol:
+                    zs[idx, f_idx] = (-v_phasor / i_phasor) * self._z_scale
+
+        return zs, pert_current, pert_voltage, window_waveforms
 
     def _integrate_ltv_dae(
         self,
@@ -827,13 +1190,86 @@ class EISSimulator(BaseSimulator):
         b_vec = self.b[:, 0] / self._i_scale
         alg = self._alg_indices
 
+        t_gammas = t_grid[:-1] + gamma * np.diff(t_grid)
+        try:
+            u_nodes = np.asarray(u_func(t_grid), dtype=float).ravel()
+            u_gammas = np.asarray(u_func(t_gammas), dtype=float).ravel()
+            if len(u_nodes) != n_pts or len(u_gammas) != n_pts - 1:
+                raise ValueError
+        except Exception:
+            u_nodes = np.array([float(u_func(float(tv))) for tv in t_grid], dtype=float)
+            u_gammas = np.array(
+                [float(u_func(float(tv))) for tv in t_gammas], dtype=float
+            )
+
         t_n = float(t_grid[0])
         y0_n = self._evaluate_trajectory_state(t_n, t_traj, y_traj)
-        jac_n = self._jacobian(t_n, y0_n, inputs)
-        u_n = u_func(t_n)
-        x_n = self._consistent_initial_perturbation(jac_n, u_n)
+        jac_0_sparse = self._jacobian(t_n, y0_n, inputs)
+        u_n = float(u_nodes[0])
+        x_n = self._consistent_initial_perturbation(jac_0_sparse, u_n)
         dy[:, 0] = x_n
 
+        # Use direct LAPACK solves for small/medium state vectors (typical 1D models)
+        # to avoid per-step sparse CSC construction and symbolic factorisation overhead.
+        use_dense = n_states <= 250
+        if use_dense:
+            built_model = self.simulation.built_model
+            casadi_inputs = (
+                casadi.vertcat(*[inputs[name] for name in sorted(inputs)])
+                if inputs is not None and built_model.convert_to_format == "casadi"
+                else inputs or []
+            )
+            m_dense = self.M.toarray()
+            jac_n = jac_0_sparse.toarray()
+
+            for step in range(n_pts - 1):
+                t_next = float(t_grid[step + 1])
+                h = t_next - t_n
+                if h <= 0.0:
+                    dy[:, step + 1] = x_n
+                    continue
+
+                h_d = h * d_coeff
+                t_gamma = float(t_gammas[step])
+
+                r_n = jac_n @ x_n + b_vec * u_n
+                r_n[alg] = 0.0
+
+                y0_gamma = self._evaluate_trajectory_state(t_gamma, t_traj, y_traj)
+                jac_gamma_raw = built_model.jac_rhs_algebraic_eval(
+                    t_gamma, y0_gamma, casadi_inputs
+                )
+                jac_gamma = (
+                    jac_gamma_raw.full()
+                    if hasattr(jac_gamma_raw, "full")
+                    else np.asarray(jac_gamma_raw, dtype=float)
+                )
+                u_gamma = float(u_gammas[step])
+                rhs_gamma = m_dense @ x_n + h_d * (r_n + b_vec * u_gamma)
+                x_gamma = np.linalg.solve(m_dense - h_d * jac_gamma, rhs_gamma)
+
+                y0_next = self._evaluate_trajectory_state(t_next, t_traj, y_traj)
+                jac_next_raw = built_model.jac_rhs_algebraic_eval(
+                    t_next, y0_next, casadi_inputs
+                )
+                jac_next = (
+                    jac_next_raw.full()
+                    if hasattr(jac_next_raw, "full")
+                    else np.asarray(jac_next_raw, dtype=float)
+                )
+                u_next = float(u_nodes[step + 1])
+                rhs_next = m_dense @ (c2 * x_gamma - c1 * x_n) + h_d * (b_vec * u_next)
+                x_next = np.linalg.solve(m_dense - h_d * jac_next, rhs_next)
+
+                dy[:, step + 1] = x_next
+                t_n = t_next
+                x_n = x_next
+                jac_n = jac_next
+                u_n = u_next
+
+            return dy
+
+        jac_n = jac_0_sparse
         for step in range(n_pts - 1):
             t_next = float(t_grid[step + 1])
             h = t_next - t_n
@@ -842,7 +1278,7 @@ class EISSimulator(BaseSimulator):
                 continue
 
             h_d = h * d_coeff
-            t_gamma = t_n + gamma * h
+            t_gamma = float(t_gammas[step])
 
             # Differential stage contribution at t_n; algebraic rows are zero on the
             # constraint manifold so Stage 1 enforces the algebraic equations at t_gamma.
@@ -852,14 +1288,14 @@ class EISSimulator(BaseSimulator):
             # Stage 1: trapezoidal step from t_n to t_gamma
             y0_gamma = self._evaluate_trajectory_state(t_gamma, t_traj, y_traj)
             jac_gamma = self._jacobian(t_gamma, y0_gamma, inputs)
-            u_gamma = u_func(t_gamma)
+            u_gamma = float(u_gammas[step])
             rhs_gamma = self.M @ x_n + h_d * (r_n + b_vec * u_gamma)
             x_gamma = spsolve(self.M - h_d * jac_gamma, rhs_gamma)
 
             # Stage 2: stiffly-accurate BDF2 step to t_next (reused as FSAL at next step)
             y0_next = self._evaluate_trajectory_state(t_next, t_traj, y_traj)
             jac_next = self._jacobian(t_next, y0_next, inputs)
-            u_next = u_func(t_next)
+            u_next = float(u_nodes[step + 1])
             rhs_next = self.M @ (c2 * x_gamma - c1 * x_n) + h_d * (b_vec * u_next)
             x_next = spsolve(self.M - h_d * jac_next, rhs_next)
 

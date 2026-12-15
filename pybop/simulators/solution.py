@@ -23,6 +23,7 @@ class Solution:
     def __init__(self, inputs: Inputs = None):
         self._variables = {}
         self.all_inputs = [inputs] if inputs is not None else []
+        self.window_waveforms: dict[int, dict[str, np.ndarray]] = {}
 
     def set_solution_variable(
         self,
